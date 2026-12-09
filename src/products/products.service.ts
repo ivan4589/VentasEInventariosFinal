@@ -11,6 +11,7 @@ import { normalizeDisplayText, normalizeSearchText, requireChangeReason } from '
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ProductResponseDto } from './dto/product-response.dto';
+import { PRICE_FIELDS, mergePrices, pricingData } from './product-pricing';
 
 @Injectable()
 export class ProductsService {
@@ -314,24 +315,18 @@ export class ProductsService {
       }
     }
 
-    const priceFields = [
-      'purchasePrice',
-      'priceNormal',
-      'priceCamino',
-      'priceEspecial',
-      'priceMayorista',
-    ] as const;
-    const changedPrices = priceFields.filter(
-      (field) =>
-        updateProductDto[field] !== undefined &&
-        updateProductDto[field] !== product[field],
-    );
+    const hasPricePatch = PRICE_FIELDS.some((field) => updateProductDto[field] !== undefined);
+    const nextPrices = hasPricePatch ? mergePrices(product, updateProductDto) : undefined;
+    const changedPrices = nextPrices
+      ? PRICE_FIELDS.filter((field) => nextPrices[field] !== product[field])
+      : [];
     const changeReason = changedPrices.length
       ? requireChangeReason(updateProductDto.changeReason, 'cambiar precios')
       : undefined;
 
-    const updated = await this.prisma.product.update({
-      where: { id },
+    const save = async (database: any) => {
+    const updated = await database.product.update({
+      where: { id, ...(changedPrices.length ? { updatedAt: product.updatedAt } : {}) },
       data: {
         code: codeChanged ? normalizedCode : undefined,
         name: updateProductDto.name
@@ -343,13 +338,8 @@ export class ProductsService {
         categoryId: updateProductDto.categoryId,
         subCategoryId: updateProductDto.subCategoryId,
         weight: updateProductDto.weight,
-        purchasePrice: updateProductDto.purchasePrice,
-        priceNormal: updateProductDto.priceNormal,
-        priceCamino: updateProductDto.priceCamino,
-        priceEspecial: updateProductDto.priceEspecial,
-        priceMayorista: updateProductDto.priceMayorista,
-        minQuantityWholesale: updateProductDto.minQuantityWholesale,
-        stock: updateProductDto.stock,
+        ...(changedPrices.length && nextPrices ? pricingData(nextPrices) : {}),
+        // El stock agregado se modifica mediante movimientos de almacén, no al editar el catálogo.
         minStock: updateProductDto.minStock,
         unit: updateProductDto.unit,
         reserveQuantity: updateProductDto.reserveQuantity,
@@ -369,8 +359,18 @@ export class ProductsService {
       reason: changeReason,
       before: this.toResponse(product),
       after: this.toResponse(updated),
-    });
+    }, database);
     return this.toResponse(updated);
+    };
+    if (!changedPrices.length) return save(this.prisma);
+    try {
+      return await this.prisma.$transaction(save);
+    } catch (error) {
+      if ((error as { code?: string }).code === 'P2025') {
+        throw new ConflictException('El producto cambió durante la edición. Recarga y vuelve a intentar');
+      }
+      throw error;
+    }
   }
 
   async remove(id: string, actorId: number, reason: string) {
@@ -447,56 +447,38 @@ async reactivate(id: string, actorId: number, reason: string) {
       throw new NotFoundException(`Producto con ID ${id} no encontrado`);
     }
 
-    if (newPurchasePrice < 0) {
-      throw new BadRequestException(
-        'El precio de compra no puede ser negativo',
-      );
-    }
-
-    if (product.purchasePrice <= 0) {
-      const updated = await this.prisma.product.update({
-        where: { id },
-        data: {
-          purchasePrice: newPurchasePrice,
-        },
-      });
-
-      await this.audit.record({
-        userId: actorId,
-        action: 'PRODUCT_PURCHASE_PRICE_UPDATED',
-        entityType: 'PRODUCT',
-        entityId: id,
-        reason,
-        before: this.toResponse(product),
-        after: this.toResponse(updated),
-      });
-      return this.toResponse(updated);
-    }
-
-    const factor = newPurchasePrice / product.purchasePrice;
-
-    const updated = await this.prisma.product.update({
-      where: { id },
-      data: {
-        purchasePrice: newPurchasePrice,
-        priceNormal: product.priceNormal * factor,
-        priceCamino: product.priceCamino * factor,
-        priceEspecial: product.priceEspecial * factor,
-        priceMayorista: product.priceMayorista
-          ? product.priceMayorista * factor
-          : undefined,
-      },
+    const factor = product.purchasePrice > 0 ? newPurchasePrice / product.purchasePrice : 1;
+    const nextPrices = mergePrices(product, {
+      purchasePrice: newPurchasePrice,
+      priceNormal: product.priceNormal * factor,
+      priceCamino: product.priceCamino * factor,
+      priceEspecial: product.priceEspecial * factor,
+      ...(product.priceMayorista !== null && product.priceMayorista > 0
+        ? { priceMayorista: product.priceMayorista * factor } : {}),
     });
-
-    await this.audit.record({
-      userId: actorId,
-      action: 'PRODUCT_PURCHASE_PRICE_UPDATED',
-      entityType: 'PRODUCT',
-      entityId: id,
-      reason,
-      before: this.toResponse(product),
-      after: this.toResponse(updated),
-    });
-    return this.toResponse(updated);
+    const changeReason = requireChangeReason(reason, 'cambiar precios');
+    try {
+      return await this.prisma.$transaction(async (database) => {
+        const updated = await database.product.update({
+          where: { id, updatedAt: product.updatedAt },
+          data: pricingData(nextPrices),
+        });
+        await this.audit.record({
+          userId: actorId,
+          action: 'PRODUCT_PURCHASE_PRICE_UPDATED',
+          entityType: 'PRODUCT',
+          entityId: id,
+          reason: changeReason,
+          before: this.toResponse(product),
+          after: this.toResponse(updated),
+        }, database);
+        return this.toResponse(updated);
+      });
+    } catch (error) {
+      if ((error as { code?: string }).code === 'P2025') {
+        throw new ConflictException('El producto cambió durante la edición. Recarga y vuelve a intentar');
+      }
+      throw error;
+    }
   }
 }

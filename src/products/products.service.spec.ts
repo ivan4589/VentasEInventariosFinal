@@ -3,6 +3,7 @@ import { ProductsService } from './products.service';
 
 describe('ProductsService', () => {
   const prisma = {
+    $transaction: jest.fn(async (callback) => callback(prisma)),
     product: {
       findMany: jest.fn(),
       findFirst: jest.fn(),
@@ -88,6 +89,26 @@ describe('ProductsService', () => {
         entityId: 'product-1',
       }),
     );
+  });
+
+  it('guarda precios y porcentajes sin sobrescribir stock y conserva auditoría', async () => {
+    const product = {
+      id: 'product-1', code: 'PRD-1', name: 'Producto', purchasePrice: 100,
+      priceNormal: 110, priceCamino: 115, priceEspecial: 105,
+      priceMayorista: 103, minQuantityWholesale: 10, stock: 20,
+      updatedAt: new Date(),
+    };
+    prisma.product.findUnique.mockResolvedValue(product);
+    prisma.product.update.mockImplementation(async ({ data }) => ({ ...product, ...data }));
+    await service.update('product-1', {
+      priceNormal: 115, stock: 1, changeReason: 'Ajuste de precio normal',
+    }, 7);
+    const data = prisma.product.update.mock.calls[0][0].data;
+    expect(data).toMatchObject({ priceNormal: 115, markupNormal: 15 });
+    expect(data).not.toHaveProperty('stock');
+    expect(audit.record).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'PRODUCT_PRICES_UPDATED',
+    }), prisma);
   });
 
   it('impide asignar a otro producto un código existente', async () => {

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -9,6 +10,7 @@ import { ReportsService } from '../reports/reports.service';
 import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { UpdatePurchaseDto } from './dto/update-purchase.dto';
 import { PurchaseResponseDto } from './dto/purchase-response.dto';
+import { pricingData, roundMoney } from '../products/product-pricing';
 
 interface PreparedDetail {
   productId: string;
@@ -70,19 +72,11 @@ export class PurchasesService {
   }
 
   private roundMoney(value: number): number {
-    return Math.round((value + Number.EPSILON) * 100) / 100;
+    return roundMoney(value);
   }
 
   private roundQuantity(value: number): number {
     return Math.round((value + Number.EPSILON) * 1_000_000) / 1_000_000;
-  }
-
-  private calculateMarkup(purchasePrice: number, salePrice: number): number {
-    if (purchasePrice <= 0) {
-      return 0;
-    }
-
-    return this.roundMoney((salePrice / purchasePrice - 1) * 100);
   }
 
   private async recalculateWeightedPurchasePrice(
@@ -852,6 +846,20 @@ export class PurchasesService {
 
       for (const detail of group.details) {
         const product = detail.product;
+        // Una propuesta pendiente no debe reemplazar una edición manual posterior.
+        const laterPriceEdit = await prisma.dataAuditLog.findFirst({
+          where: {
+            entityType: 'PRODUCT',
+            entityId: product.id,
+            action: { in: ['PRODUCT_PRICES_UPDATED', 'PRODUCT_PURCHASE_PRICE_UPDATED'] },
+            createdAt: { gt: detail.updatedAt },
+          },
+          select: { id: true },
+        });
+        if (laterPriceEdit) {
+          throw new ConflictException('Los precios de ' + product.name +
+            ' cambiaron después de preparar la compra. Revisa y actualiza la compra antes de recibirla');
+        }
         const previousStockValue = product.stock * product.purchasePrice;
         const receivedStockValue = detail.quantity * detail.unitPrice;
         const stockAfterReceipt = product.stock + detail.quantity;
@@ -900,25 +908,6 @@ export class PurchasesService {
               ? null
               : this.roundMoney(detail.priceMayorista);
           updateData.minQuantityWholesale = detail.minQuantityWholesale;
-          updateData.markupNormal = this.calculateMarkup(
-            newPurchasePrice,
-            detail.priceNormal,
-          );
-          updateData.markupCamino = this.calculateMarkup(
-            newPurchasePrice,
-            detail.priceCamino,
-          );
-          updateData.markupEspecial = this.calculateMarkup(
-            newPurchasePrice,
-            detail.priceEspecial,
-          );
-
-          if (detail.priceMayorista !== null) {
-            updateData.markupMayorista = this.calculateMarkup(
-              newPurchasePrice,
-              detail.priceMayorista,
-            );
-          }
         } else {
           // Compatibilidad con compras pendientes creadas antes
           // de guardar los precios propuestos en cada detalle.
@@ -939,12 +928,22 @@ export class PurchasesService {
           }
         }
 
-        await prisma.product.update({
-          where: {
-            id: product.id,
-          },
+        Object.assign(updateData, pricingData({
+          purchasePrice: newPurchasePrice,
+          priceNormal: updateData.priceNormal,
+          priceCamino: updateData.priceCamino,
+          priceEspecial: updateData.priceEspecial,
+          priceMayorista: updateData.priceMayorista ?? null,
+          minQuantityWholesale: detail.pricingConfigured
+            ? detail.minQuantityWholesale : product.minQuantityWholesale,
+        }));
+        const result = await prisma.product.updateMany({
+          where: { id: product.id, updatedAt: product.updatedAt },
           data: updateData,
         });
+        if (result.count !== 1) {
+          throw new ConflictException('El producto cambió durante la recepción. Vuelve a intentar');
+        }
       }
 
       await prisma.purchaseProvider.update({
